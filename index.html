@@ -1,0 +1,391 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { 
+  Building, Droplet, Zap, Settings, Calculator, 
+  RotateCcw, PlusCircle, Trash2, Cloud, RefreshCw, 
+  Archive, ArrowLeft, Users, Share2, LogOut
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc, addDoc, deleteDoc, updateDoc, getDoc } from 'firebase/firestore';
+
+// --- ตั้งค่า Firebase ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+
+const formatThaiMonth = (yyyy_mm) => {
+  if (!yyyy_mm) return '';
+  const [y, m] = yyyy_mm.split('-');
+  return `${THAI_MONTHS[parseInt(m)-1]} ${parseInt(y) + 543}`;
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [aptId, setAptId] = useState(localStorage.getItem('shared_apt_id') || ''); // รหัสอพาร์ทเม้นท์ที่ใช้ร่วมกัน
+  const [isJoined, setIsJoined] = useState(!!localStorage.getItem('shared_apt_id'));
+  
+  const [rooms, setRooms] = useState([]);
+  const [historyList, setHistoryList] = useState([]);
+  const [viewingHistoryId, setViewingHistoryId] = useState(null);
+  const [rates, setRates] = useState({ water: 18, elec: 8 });
+  
+  const [showSettings, setShowSettings] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [syncStatus, setSyncStatus] = useState('connecting');
+  const [modal, setModal] = useState({ isOpen: false, type: '', data: null });
+
+  // 1. Auth & Initial Setup
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      if (u) setLoading(false);
+    });
+  }, []);
+
+  // 2. Data Fetching (Public Path ตามกฎ Rule 1 สำหรับการแชร์ข้อมูล)
+  useEffect(() => {
+    if (!user || !isJoined || !aptId) return;
+
+    setSyncStatus('connecting');
+    
+    // Path สำหรับข้อมูลส่วนกลางที่แชร์กัน: /artifacts/{appId}/public/data/{aptId}_rooms
+    const roomsRef = collection(db, 'artifacts', appId, 'public', 'data', `${aptId}_rooms`);
+    const unsubRooms = onSnapshot(roomsRef, (snapshot) => {
+      const data = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      data.sort((a, b) => (a.room || "").localeCompare(b.room || "", undefined, {numeric: true}));
+      setRooms(data);
+      setSyncStatus('synced');
+    }, () => setSyncStatus('error'));
+
+    const settingsRef = doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_settings`, 'rates');
+    const unsubSettings = onSnapshot(settingsRef, (d) => {
+      if (d.exists()) setRates(d.data());
+      else setDoc(settingsRef, { water: 18, elec: 8 });
+    });
+
+    const historyRef = collection(db, 'artifacts', appId, 'public', 'data', `${aptId}_history`);
+    const unsubHistory = onSnapshot(historyRef, (snapshot) => {
+      const hData = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      hData.sort((a, b) => b.createdAt - a.createdAt);
+      setHistoryList(hData);
+    });
+
+    return () => { unsubRooms(); unsubSettings(); unsubHistory(); };
+  }, [user, isJoined, aptId]);
+
+  // --- Logic การคำนวณเงิน ---
+  const calculatedRooms = useMemo(() => {
+    const dataToUse = viewingHistoryId ? (historyList.find(h => h.id === viewingHistoryId)?.records || []) : rooms;
+    
+    return dataToUse.map(r => {
+      if (viewingHistoryId) return r; // ประวัติคำนวณมาแล้ว
+
+      const wUse = Math.max(0, (r.currWater || 0) - (r.prevWater || 0));
+      const eUse = Math.max(0, (r.currElec || 0) - (r.prevElec || 0));
+      
+      let wCost = wUse * rates.water;
+      if (r.currWater !== '') {
+        if (wCost < 100) wCost = 100; // ขั้นต่ำ 100 บาท
+      } else wCost = 0;
+
+      const eCost = eUse * rates.elec;
+      return { 
+        ...r, wUse, eUse, wCost, eCost, total: wCost + eCost,
+        isWError: (r.currWater || 0) < (r.prevWater || 0) && r.currWater !== '',
+        isEError: (r.currElec || 0) < (r.prevElec || 0) && r.currElec !== ''
+      };
+    });
+  }, [rooms, historyList, viewingHistoryId, rates]);
+
+  const totalSummary = useMemo(() => {
+    return calculatedRooms.reduce((acc, r) => ({
+      w: acc.w + r.wCost, e: acc.e + r.eCost, t: acc.t + r.total
+    }), { w: 0, e: 0, t: 0 });
+  }, [calculatedRooms]);
+
+  // --- Functions ---
+  const joinApartment = () => {
+    if (!aptId.trim()) return;
+    localStorage.setItem('shared_apt_id', aptId.trim());
+    setIsJoined(true);
+  };
+
+  const logoutApt = () => {
+    if (confirm("ต้องการออกจากรหัสอพาร์ทเม้นท์นี้หรือไม่?")) {
+      localStorage.removeItem('shared_apt_id');
+      setAptId('');
+      setIsJoined(false);
+      setViewingHistoryId(null);
+    }
+  };
+
+  const updateRoom = async (id, field, value) => {
+    if (!user || viewingHistoryId) return;
+    setSyncStatus('saving');
+    await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_rooms`, id), { [field]: value });
+  };
+
+  const addRoom = async () => {
+    if (!user || viewingHistoryId) return;
+    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', `${aptId}_rooms`), {
+      room: (rooms.length + 1).toString(), prevWater: 0, currWater: '', prevElec: 0, currElec: ''
+    });
+  };
+
+  const executeNewMonth = async (selectedMonth) => {
+    setSyncStatus('saving');
+    const label = formatThaiMonth(selectedMonth);
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_history`, selectedMonth), {
+      monthStr: selectedMonth, label, records: calculatedRooms, createdAt: Date.now()
+    });
+    for (const r of rooms) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_rooms`, r.id), {
+        prevWater: r.currWater || r.prevWater, currWater: '',
+        prevElec: r.currElec || r.prevElec, currElec: ''
+      });
+    }
+  };
+
+  if (loading) return <div className="p-10 text-center font-sans">กำลังเชื่อมต่อ...</div>;
+
+  // --- หน้าจอสำหรับใส่รหัสอพาร์ทเม้นท์ ---
+  if (!isJoined) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 font-sans">
+        <div className="bg-white p-8 rounded-3xl shadow-xl max-w-md w-full text-center border border-slate-100">
+          <div className="bg-blue-100 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-6">
+            <Building size={40} className="text-blue-600" />
+          </div>
+          <h1 className="text-2xl font-bold text-slate-800 mb-2">ยินดีต้อนรับ</h1>
+          <p className="text-slate-500 mb-8">กรุณาระบุ "รหัสอพาร์ทเม้นท์" เพื่อใช้งานหรือแชร์ข้อมูลกับคนอื่น</p>
+          
+          <div className="text-left mb-6">
+            <label className="block text-sm font-bold text-slate-700 mb-2">รหัสอพาร์ทเม้นท์ (ภาษาอังกฤษหรือตัวเลข)</label>
+            <input 
+              type="text" 
+              className="w-full border-2 border-slate-200 rounded-xl p-4 text-xl outline-none focus:border-blue-500 transition-all uppercase"
+              placeholder="เช่น MYAPT101"
+              value={aptId}
+              onChange={(e) => setAptId(e.target.value.replace(/[^a-zA-Z0-9_]/g, ''))}
+            />
+            <p className="text-xs text-slate-400 mt-2">* ใช้รหัสเดียวกันใน iPad และคอมพิวเตอร์เพื่อดูข้อมูลร่วมกัน</p>
+          </div>
+          
+          <button 
+            onClick={joinApartment}
+            disabled={!aptId}
+            className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-bold py-4 rounded-xl shadow-lg transition-all transform hover:scale-[1.02]"
+          >
+            เข้าสู่ระบบอพาร์ทเม้นท์
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // --- หน้าจอแอปพลิเคชันหลัก ---
+  return (
+    <div className="min-h-screen bg-slate-100 font-sans pb-10">
+      {/* Modals */}
+      {modal.isOpen && modal.type === 'newMonth' && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl animate-in zoom-in-95">
+            <h3 className="text-xl font-bold mb-4 flex items-center gap-2"><Archive className="text-blue-600"/> บันทึกข้อมูลรายเดือน</h3>
+            <div className="space-y-4 mb-6">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">เลือกเดือน พ.ศ.:</label>
+                <div className="flex gap-2">
+                  <select className="flex-1 border p-3 rounded-xl bg-slate-50" value={modal.data ? modal.data.split('-')[1] : ''} onChange={e => setModal({...modal, data: `${modal.data.split('-')[0]}-${e.target.value}`})}>
+                    {THAI_MONTHS.map((m, i) => <option key={i} value={String(i+1).padStart(2, '0')}>{m}</option>)}
+                  </select>
+                  <select className="w-24 border p-3 rounded-xl bg-slate-50" value={modal.data ? modal.data.split('-')[0] : ''} onChange={e => setModal({...modal, data: `${e.target.value}-${modal.data.split('-')[1]}`})}>
+                    {[0,1,2].map(i => { const y = new Date().getFullYear() - 1 + i; return <option key={y} value={y}>{y+543}</option> })}
+                  </select>
+                </div>
+              </div>
+              <p className="text-blue-600 font-bold text-center py-2 bg-blue-50 rounded-lg">{formatThaiMonth(modal.data)}</p>
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => setModal({isOpen:false})} className="flex-1 py-3 font-bold text-slate-500 bg-slate-100 rounded-xl">ยกเลิก</button>
+              <button onClick={() => { executeNewMonth(modal.data); setModal({isOpen:false}); }} className="flex-1 py-3 font-bold text-white bg-blue-600 rounded-xl shadow-md">ตกลง</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Header */}
+      <header className={`${viewingHistoryId ? 'bg-slate-700' : 'bg-blue-700'} text-white p-4 shadow-lg sticky top-0 z-30`}>
+        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
+          <div className="flex items-center gap-3">
+            {viewingHistoryId && <button onClick={() => setViewingHistoryId(null)} className="p-2 bg-slate-600 rounded-full hover:bg-slate-500"><ArrowLeft size={18}/></button>}
+            <div>
+              <div className="flex items-center gap-2">
+                <Building size={20}/>
+                <h1 className="text-lg font-bold truncate max-w-[150px] sm:max-w-none">ระบบ: {aptId}</h1>
+              </div>
+              {viewingHistoryId && <p className="text-xs text-slate-300 font-bold">{historyList.find(h => h.id === viewingHistoryId)?.label}</p>}
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
+            <select 
+              className="bg-white/20 border border-white/20 rounded-lg p-2 text-xs font-bold outline-none"
+              value={viewingHistoryId || ''}
+              onChange={e => setViewingHistoryId(e.target.value || null)}
+            >
+              <option value="" className="text-slate-900">บันทึกปัจจุบัน (เปิดแชร์อยู่)</option>
+              {historyList.map(h => <option key={h.id} value={h.id} className="text-slate-900">แฟ้ม: {h.label}</option>)}
+            </select>
+            
+            <button onClick={() => setShowSettings(!showSettings)} className="p-2 bg-white/20 rounded-lg hover:bg-white/30"><Settings size={18}/></button>
+            <button onClick={logoutApt} className="p-2 bg-red-500/80 rounded-lg hover:bg-red-600"><LogOut size={18}/></button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto p-4 space-y-4">
+        {/* Settings */}
+        {showSettings && (
+          <div className="bg-white p-4 rounded-2xl shadow-sm border flex flex-col sm:flex-row gap-4 animate-in slide-in-from-top-2">
+             <div className="flex-1 p-3 bg-blue-50 rounded-xl">
+               <label className="text-xs font-bold text-blue-700 mb-1 block">ค่าน้ำ (ขั้นต่ำ 100.-)</label>
+               <input type="number" value={rates.water} onChange={e => {
+                 const v = Number(e.target.value);
+                 setRates(p => ({...p, water: v}));
+                 setDoc(doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_settings`, 'rates'), { ...rates, water: v });
+               }} className="w-full p-2 rounded-lg border focus:ring-2 focus:ring-blue-400 outline-none" />
+             </div>
+             <div className="flex-1 p-3 bg-amber-50 rounded-xl">
+               <label className="text-xs font-bold text-amber-700 mb-1 block">ค่าไฟ / หน่วย</label>
+               <input type="number" value={rates.elec} onChange={e => {
+                 const v = Number(e.target.value);
+                 setRates(p => ({...p, elec: v}));
+                 setDoc(doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_settings`, 'rates'), { ...rates, elec: v });
+               }} className="w-full p-2 rounded-lg border focus:ring-2 focus:ring-amber-400 outline-none" />
+             </div>
+             <div className="flex-1 p-3 bg-slate-50 rounded-xl border border-dashed flex items-center justify-between">
+               <div>
+                 <p className="text-[10px] text-slate-500 font-bold">แชร์รหัสนี้ให้ผู้อื่น:</p>
+                 <p className="text-sm font-black text-slate-800 tracking-widest">{aptId}</p>
+               </div>
+               <Share2 size={20} className="text-slate-400 cursor-pointer hover:text-blue-500" onClick={() => {
+                 document.execCommand('copy'); 
+                 alert(`คัดลอกรหัสอพาร์ทเม้นท์ ${aptId} แล้ว`);
+               }}/>
+             </div>
+          </div>
+        )}
+
+        {/* Dashboard */}
+        <div className="grid grid-cols-3 gap-2 sm:gap-4">
+          <div className="bg-white p-3 rounded-2xl shadow-sm border-b-4 border-blue-500">
+            <p className="text-[10px] sm:text-xs text-slate-500 font-bold uppercase">น้ำรวม</p>
+            <p className="text-base sm:text-xl font-black text-slate-800">{totalSummary.w.toLocaleString()} บ.</p>
+          </div>
+          <div className="bg-white p-3 rounded-2xl shadow-sm border-b-4 border-amber-500">
+            <p className="text-[10px] sm:text-xs text-slate-500 font-bold uppercase">ไฟรวม</p>
+            <p className="text-base sm:text-xl font-black text-slate-800">{totalSummary.e.toLocaleString()} บ.</p>
+          </div>
+          <div className="bg-white p-3 rounded-2xl shadow-sm border-b-4 border-green-500">
+            <p className="text-[10px] sm:text-xs text-slate-500 font-bold uppercase">รวมสุทธิ</p>
+            <p className="text-base sm:text-xl font-black text-green-600">{totalSummary.t.toLocaleString()} บ.</p>
+          </div>
+        </div>
+
+        {/* Toolbar */}
+        <div className="flex flex-col sm:flex-row gap-2">
+          <div className="relative flex-1">
+            <input placeholder="ค้นหาห้อง..." className="w-full p-3 pl-4 rounded-2xl bg-white shadow-sm border-none outline-none focus:ring-2 focus:ring-blue-500 font-medium" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
+          </div>
+          {!viewingHistoryId && (
+            <div className="flex gap-2">
+              <button onClick={addRoom} className="flex-1 sm:px-6 py-3 bg-white text-blue-600 font-bold rounded-2xl border-2 border-blue-100 hover:bg-blue-50 flex items-center justify-center gap-2"><PlusCircle size={18}/>เพิ่มห้อง</button>
+              <button onClick={() => setModal({isOpen:true, type:'newMonth', data: `${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}`})} className="flex-1 sm:px-6 py-3 bg-slate-800 text-white font-bold rounded-2xl shadow-lg hover:bg-black flex items-center justify-center gap-2"><Archive size={18}/>เซฟรายเดือน</button>
+            </div>
+          )}
+        </div>
+
+        {/* Table */}
+        <div className="bg-white rounded-2xl shadow-sm border overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm min-w-[800px]">
+              <thead className="bg-slate-50 text-slate-500 border-b">
+                <tr>
+                  <th className="p-3 text-center border-r sticky left-0 bg-slate-50 font-black shadow-[1px_0_0_0_#e2e8f0] z-20 w-20 sm:w-28" rowSpan="2">ห้อง</th>
+                  <th className="p-2 text-center bg-blue-50/50 border-r" colSpan="3">มิเตอร์น้ำ (มิน. 100.-)</th>
+                  <th className="p-2 text-center bg-amber-50/50 border-r" colSpan="3">มิเตอร์ไฟ</th>
+                  <th className="p-3 text-right font-black w-24 sm:w-32" rowSpan="2">รวมเงิน<br/><span className="text-[10px] italic text-slate-400 font-normal">บาท</span></th>
+                  {!viewingHistoryId && <th className="p-3 text-center w-12" rowSpan="2"></th>}
+                </tr>
+                <tr className="text-[10px] bg-white border-b uppercase">
+                  <th className="p-2 border-r w-16 sm:w-24">ก่อน</th>
+                  <th className="p-2 border-r text-blue-600 w-20 sm:w-32">จด</th>
+                  <th className="p-2 border-r w-16 sm:w-24">บ.</th>
+                  <th className="p-2 border-r w-16 sm:w-24">ก่อน</th>
+                  <th className="p-2 border-r text-amber-600 w-20 sm:w-32">จด</th>
+                  <th className="p-2 border-r w-16 sm:w-24">บ.</th>
+                </tr>
+              </thead>
+              <tbody>
+                {calculatedRooms.filter(r => r.room.includes(searchQuery)).map(r => (
+                  <tr key={r.id} className="border-b hover:bg-blue-50/30">
+                    <td className="p-0 border-r sticky left-0 bg-white transition-colors group-hover:bg-blue-50/30 shadow-[1px_0_0_0_#e2e8f0] z-10">
+                      <input value={r.room} readOnly={viewingHistoryId} className="w-full p-3 text-center font-black outline-none bg-transparent" onChange={e => {
+                        const v = e.target.value;
+                        setRooms(p => p.map(x => x.id === r.id ? {...x, room: v} : x));
+                      }} onBlur={e => updateRoom(r.id, 'room', e.target.value)} />
+                    </td>
+                    
+                    {/* Water */}
+                    <td className="p-1 border-r"><input type="number" value={r.prevWater} readOnly={viewingHistoryId} className="w-full text-center text-slate-400 bg-transparent" onChange={e => updateRoom(r.id, 'prevWater', Number(e.target.value))} /></td>
+                    <td className="p-1 border-r">
+                      <input type="number" value={r.currWater} readOnly={viewingHistoryId} className={`w-full text-center font-bold p-2 rounded-lg outline-none ${r.isWError ? 'bg-red-100 text-red-600' : (viewingHistoryId ? 'text-slate-500' : 'bg-blue-50 text-blue-800 focus:bg-white focus:ring-2 focus:ring-blue-400')}`} onChange={e => {
+                        const v = e.target.value === '' ? '' : Number(e.target.value);
+                        setRooms(p => p.map(x => x.id === r.id ? {...x, currWater: v} : x));
+                      }} onBlur={e => updateRoom(r.id, 'currWater', e.target.value === '' ? '' : Number(e.target.value))} />
+                    </td>
+                    <td className="p-1 border-r text-right font-bold text-blue-600 pr-2">
+                      {r.wCost.toLocaleString()}
+                      {r.wCost === 100 && r.wUse * rates.water < 100 && r.currWater !== '' && <span className="block text-[8px] text-red-400 font-normal leading-none">ขั้นต่ำ</span>}
+                    </td>
+
+                    {/* Elec */}
+                    <td className="p-1 border-r"><input type="number" value={r.prevElec} readOnly={viewingHistoryId} className="w-full text-center text-slate-400 bg-transparent" onChange={e => updateRoom(r.id, 'prevElec', Number(e.target.value))} /></td>
+                    <td className="p-1 border-r">
+                      <input type="number" value={r.currElec} readOnly={viewingHistoryId} className={`w-full text-center font-bold p-2 rounded-lg outline-none ${r.isEError ? 'bg-red-100 text-red-600' : (viewingHistoryId ? 'text-slate-500' : 'bg-amber-50 text-amber-800 focus:bg-white focus:ring-2 focus:ring-amber-400')}`} onChange={e => {
+                        const v = e.target.value === '' ? '' : Number(e.target.value);
+                        setRooms(p => p.map(x => x.id === r.id ? {...x, currElec: v} : x));
+                      }} onBlur={e => updateRoom(r.id, 'currElec', e.target.value === '' ? '' : Number(e.target.value))} />
+                    </td>
+                    <td className="p-1 border-r text-right font-bold text-amber-600 pr-2">{r.eCost.toLocaleString()}</td>
+
+                    <td className="p-2 text-right font-black text-green-600 text-lg pr-4">{r.total.toLocaleString()}</td>
+                    {!viewingHistoryId && (
+                      <td className="p-1 text-center">
+                        <button onClick={() => { if(confirm(`ลบห้อง ${r.room}?`)) deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', `${aptId}_rooms`, r.id)); }} className="text-slate-300 hover:text-red-500 p-2"><Trash2 size={16}/></button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <p className="text-[10px] text-center text-slate-400 font-bold uppercase tracking-wider">แชร์รหัสอพาร์ทเม้นท์ให้ผู้อื่นเพื่อใช้งานร่วมกัน | ข้อมูลบันทึกบน Cloud แบบ Real-time</p>
+      </main>
+    </div>
+  );
+}
